@@ -2,6 +2,12 @@
 
 [![CodeFactor](https://www.codefactor.io/repository/github/thehelltower/FreeDot/badge)](https://www.codefactor.io/repository/github/thehelltower/FreeDot)
 
+## Real Note
+
+Please see and click on Real Note at the end of the README. Don't be silly.
+
+---
+
 ## 🎯 What is FreeDot?
 
 **FreeDot** is an open-source, lightweight .NET obfuscation and protection tool that provides advanced code protection similar to the commercial solution ArmDot. Built entirely with **dnlib**, FreeDot implements (kind of) sophisticated obfuscation techniques to protect .NET applications from reverse engineering, piracy, and code theft.
@@ -134,3 +140,40 @@ Before deploying protected applications, ensure:
 **FreeDot - (very) Professional-grade .NET protection, freely available.**
 
 *Protect your intellectual property without breaking the bank.*
+
+<details>
+    <summary>
+        <a href="https://github.com/TheHellTower/FreeDot"></a>📝 Real Note
+    </summary>
+This tool has been created with the sole intent to **study and understand** how Calli-based method protection and string encryption in ArmDot *might* work internally. It represents a (kind of) **research project** and **educational exploration** into *advanced* .NET obfuscation techniques.
+
+### Important Considerations:
+
+**⚠️ Experimental Nature:**
+- This implementation was tested on **very basic** files with no exception handlers, complex control flow, or edge cases
+- It should **NOT** be expected to work with real-world, production-grade applications
+- Many scenarios (async/await, reflection-heavy code, complex inheritance, etc.) are not supported
+
+**🔬 Research Purpose:**
+- Created to understand the mechanics of function pointer-based protection (`calli` instructions)
+- Designed to study string encryption patterns similar to commercial protectors
+- Intended for educational use and .NET internals study
+
+**🛡️ Protection Against Misuse:**
+- The code is intentionally kept at a **proof-of-concept** level
+- It avoids being a "production-ready" solution to prevent potential resale or misuse
+- Anyone wishing to use this in production would need to invest significant effort in:
+  - Handling complex edge cases
+  - Adding proper error handling
+  - Testing with real-world applications
+  - Implementing additional security layers
+
+**🎯 For Developers & Researchers:**
+This project is best suited for:
+- Learning about .NET assembly manipulation with dnlib
+- Understanding how commercial obfuscators implement method indirection
+- Studying string encryption techniques in .NET
+- As a starting point I guess for academic research in code protection
+
+**Remember:** This is not ArmDot, nor is it intended to be a replacement. It's a simplified, educational implementation that demonstrates certain protection concepts.
+</details>

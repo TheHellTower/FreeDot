@@ -145,6 +145,7 @@ Before deploying protected applications, ensure:
     <summary>
         <a href="https://github.com/TheHellTower/FreeDot"></a>📝 Real Note
     </summary>
+    
 This tool has been created with the sole intent to **study and understand** how Calli-based method protection and string encryption in ArmDot *might* work internally. It represents a (kind of) **research project** and **educational exploration** into *advanced* .NET obfuscation techniques.
 
 ### Important Considerations:

@@ -65,6 +65,12 @@ Always comply with applicable laws and respect intellectual property rights.
 
 *Visual representation of how FreeDot transforms your code*
 
+### 🎬 Demo
+
+![FreeDot demo](assets/demo.gif)
+
+*Opening a project in the FreeDot GUI, adding a license bound to the PC's hardware, blocking an old one and building with virtualization and licensing, then running the protected app without a license, with the blocked license and with the new one*
+
 ---
 
 ## 🔍 Example Transformation

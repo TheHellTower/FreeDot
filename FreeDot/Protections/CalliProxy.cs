@@ -1,4 +1,4 @@
-﻿using dnlib.DotNet;
+using dnlib.DotNet;
 using dnlib.DotNet.Emit;
 using System;
 using System.Collections.Generic;
@@ -6,377 +6,395 @@ using System.Linq;
 
 namespace FreeDot.Protections
 {
+    // Control flow obfuscation: a method is cut into code groups (a group starts where the evaluation stack is empty and takes
+    // in every block it reaches with values still on the stack). Each group becomes a private static method
+    //     ret Group(ref int state, locals..., args...)
+    // that ends by storing the next group's number in state. The method itself becomes a loop calling table[state] with
+    // calli until state is the return number. The table is one IntPtr[] per type, filled with ldftn in the type initializer.
     internal static class CalliProxy
     {
-        private static Dictionary<TypeDef, FieldDef> typeMethodTables = new Dictionary<TypeDef, FieldDef>();
-        private static Dictionary<TypeDef, List<MethodDef>> typeStubMethods = new Dictionary<TypeDef, List<MethodDef>>();
-        private static Dictionary<MethodDef, int> methodIndices = new Dictionary<MethodDef, int>();
-        private static int nextMethodIndex = 0;
+        private sealed class Refused : Exception { public Refused(string message) : base(message) { } }
 
         internal static void Execute(ModuleDefMD Module)
         {
-            try
+            Console.WriteLine("[CalliProxy] Starting Calli Proxy protection...");
+            int count = 0;
+
+            foreach (TypeDef Type in Module.GetTypes().Where(T => !T.IsGlobalModuleType && !T.IsInterface && !T.HasGenericParameters).ToArray())
             {
-                Console.WriteLine("[CalliProxy] Starting Calli Proxy protection...");
+                var table = new FieldDefUser(Generator.RandomName(), new FieldSig(new SZArraySig(Module.CorLibTypes.IntPtr)), FieldAttributes.Private | FieldAttributes.Static);
+                var stateMethods = new List<MethodDef>();
 
-                foreach (TypeDef Type in Module.GetTypes().Where(T => !T.IsGlobalModuleType && T.HasMethods))
-                    if (ShouldProcessType(Type))
-                        ProcessType(Type);
-
-                Console.WriteLine($"[CalliProxy] Protection completed. Protected {methodIndices.Count} methods");
-                //Console.WriteLine($"[CalliProxy] Protection completed. Protected {methodIndices.Count} methods across {typeMethodTables.Count} types");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[CalliProxy] Error: {ex.Message}");
-                Console.WriteLine($"[CalliProxy] StackTrace: {ex.StackTrace}");
-                throw;
-            }
-        }
-
-        private static bool ShouldProcessType(TypeDef Type)
-        {
-            if (Type.IsGlobalModuleType || Type.IsRuntimeSpecialName || Type.IsNested)
-                return false;
-
-            if (Type.IsInterface || Type.IsAbstract)
-                return false;
-
-            return Type.Methods.Any(M => M.HasBody && M.Body.HasInstructions && ShouldProtectMethod(M));
-        }
-
-        private static void ProcessType(TypeDef Type)
-        {
-            try
-            {
-
-                typeStubMethods[Type] = new List<MethodDef>();
-                var typeMethodIndex = 0;
-
-                FieldDef methodTableField = CreateMethodTableField(Type);
-                typeMethodTables[Type] = methodTableField;
-
-                List<MethodDef> methodsToProtect = Type.Methods.Where(ShouldProtectMethod).ToList();
-
-                foreach (MethodDef Method in methodsToProtect)
+                foreach (MethodDef Method in Type.Methods.ToArray())
                 {
+                    if (!ShouldProtectMethod(Method)) continue;
                     try
                     {
-                        ProtectMethodInType(Method, Type, typeMethodIndex++, methodTableField);
+                        ProtectMethod(Method, table, stateMethods);
+                        count++;
                     }
-                    catch (Exception ex)
+                    catch (Refused ex)
                     {
-                        Console.WriteLine($"[CalliProxy] Error protecting Method {Method.Name} in Type {Type.Name}: {ex.Message}");
+                        Method.Body.OptimizeMacros();
+                        Console.WriteLine($"[CalliProxy] Skipped {Method.FullName}: {ex.Message}");
                     }
                 }
 
-                AddTypeInitialization(Type, methodTableField);
+                if (stateMethods.Count == 0) continue;
+                Type.Fields.Add(table);
+                foreach (MethodDef stateMethod in stateMethods)
+                    Type.Methods.Add(stateMethod);
+                AddTypeInitialization(Type, table, stateMethods);
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[CalliProxy] Error processing Type {Type.Name}: {ex.Message}");
-            }
-        }
 
-        private static FieldDef CreateMethodTableField(TypeDef Type)
-        {
-            string fieldName = Generator.RandomName();
-            FieldDefUser methodTableField = new FieldDefUser(fieldName, new FieldSig(new SZArraySig(Type.Module.CorLibTypes.IntPtr)), FieldAttributes.Private | FieldAttributes.Static);
-
-            Type.Fields.Add(methodTableField);
-
-            return methodTableField;
+            Console.WriteLine($"[CalliProxy] Protection completed. Protected {count} methods");
         }
 
         private static bool ShouldProtectMethod(MethodDef Method)
         {
-            if (Method.IsAbstract || Method.IsPinvokeImpl || Method.IsRuntimeSpecialName || Method.DeclaringType.IsDelegate)
+            if (!Method.HasBody || !Method.Body.HasInstructions || VM.Protected.Contains(Method))
                 return false;
-
-            if (Method.IsStaticConstructor)
+            // Exception handlers, generic code (the group methods are non-generic) and code that needs the method's own frame
+            if (Method.Body.HasExceptionHandlers || Method.HasGenericParameters || Method.MethodSig.IsVarArg)
                 return false;
-
-            if (Method.Body == null || !Method.Body.HasInstructions)
+            if (Method.Body.Variables.Any(L => L.Type.IsByRef || L.Type.IsPinned))
                 return false;
-
-            if (methodIndices.ContainsKey(Method))
-                return false;
-
-            return true;
+            return !Method.Body.Instructions.Any(I => I.OpCode.Code == Code.Jmp || I.OpCode.Code == Code.Arglist || I.OpCode.Code == Code.Localloc || I.OpCode.Code == Code.Tailcall);
         }
 
-        private static void ProtectMethodInType(MethodDef Method, TypeDef Type, int methodIndex, FieldDef methodTableField)
+        private static void ProtectMethod(MethodDef Method, FieldDef table, List<MethodDef> stateMethods)
         {
-            methodIndices[Method] = nextMethodIndex++;
+            CilBody body = Method.Body;
+            ModuleDef Module = Method.Module;
+            body.SimplifyMacros(Method.Parameters);
+            IList<Instruction> instrs = body.Instructions;
+            int n = instrs.Count;
+            var index = new Dictionary<Instruction, int>();
+            for (int i = 0; i < n; i++) index[instrs[i]] = i;
 
-            MethodDef stubMethod = CreateStubMethod(Method, methodIndex, Type);
-            typeStubMethods[Type].Add(stubMethod);
-
-            ReplaceMethodWithStateMachine(Method, methodIndex, stubMethod, Type, methodTableField);
-
-            Type.Methods.Add(stubMethod);
-        }
-
-        private static MethodDef CreateStubMethod(MethodDef originalMethod, int methodIndex, TypeDef type)
-        {
-            string stubName = Generator.RandomName();
-            MethodSig stubSig = CreateStubMethodSignature(originalMethod, type.Module);
-
-            MethodDefUser stubMethod = new MethodDefUser(stubName, stubSig, MethodAttributes.Private | MethodAttributes.Static);
-
-            CilBody body = new CilBody();
-
-            // Get the original body instructions
-            CilBody originalBody = originalMethod.Body;
-
-            // Copy variables
-            foreach (Local local in originalBody.Variables)
-                body.Variables.Add(new Local(local.Type));
-
-            // Copy exception handlers
-            foreach (ExceptionHandler eh in originalBody.ExceptionHandlers)
+            // Stack depth before each instruction (-1: unreachable)
+            int[] depth = Enumerable.Repeat(-1, n).ToArray();
+            var work = new Stack<int>();
+            depth[0] = 0;
+            work.Push(0);
+            while (work.Count > 0)
             {
-                body.ExceptionHandlers.Add(new ExceptionHandler(eh.HandlerType)
+                int i = work.Pop();
+                instrs[i].CalculateStackUsage(Method.HasReturnType, out int pushes, out int pops);
+                int after = depth[i] - pops + pushes;
+                if (pops < 0 || after < 0) throw new Refused("stack");
+                foreach (int s in Successors(instrs, index, i))
                 {
-                    TryStart = eh.TryStart,
-                    TryEnd = eh.TryEnd,
-                    HandlerStart = eh.HandlerStart,
-                    HandlerEnd = eh.HandlerEnd,
-                    CatchType = eh.CatchType,
-                    FilterStart = eh.FilterStart
-                });
+                    if (s >= n) throw new Refused("falls off the end");
+                    if (depth[s] == -1) { depth[s] = after; work.Push(s); }
+                    else if (depth[s] != after) throw new Refused("inconsistent stack");
+                }
             }
 
-            // Create a mapping of original instructions to new ones
-            var instructionMap = new Dictionary<Instruction, Instruction>();
-
-            // First pass: create all instructions
-            foreach (Instruction Instruction in originalBody.Instructions)
+            // Basic blocks
+            var leader = new bool[n + 1];
+            leader[0] = leader[n] = true;
+            for (int i = 0; i < n; i++)
             {
-                Instruction newInstr = null;
-                
-                // Handle parameter loads with another sexy If-Wall
-                if (Instruction.OpCode == OpCodes.Ldarg_0)
+                FlowControl flow = instrs[i].OpCode.FlowControl;
+                if (flow == FlowControl.Branch || flow == FlowControl.Cond_Branch || flow == FlowControl.Return || flow == FlowControl.Throw)
                 {
-                    if (originalMethod.IsStatic)
+                    leader[i + 1] = true;
+                    foreach (Instruction target in Targets(instrs[i]))
+                        leader[index[target]] = true;
+                }
+            }
+            var blockStart = new List<int>();
+            for (int i = 0; i < n; i++)
+                if (leader[i]) blockStart.Add(i);
+            var blockOf = new int[n];
+            for (int b = 0; b < blockStart.Count; b++)
+                for (int i = blockStart[b]; i < n && (i == blockStart[b] || !leader[i]); i++)
+                    blockOf[i] = b;
+            Func<int, int> blockEnd = b => b + 1 < blockStart.Count ? blockStart[b + 1] : n;
+
+            // Code groups: a reachable block entered with an empty stack starts one; blocks entered with values on the stack
+            // join the group of the block that jumps or falls into them
+            var groupOf = Enumerable.Repeat(-1, blockStart.Count).ToArray();
+            var groups = new List<List<int>>();
+            var entries = new List<int>();
+            for (int b = 0; b < blockStart.Count; b++)
+            {
+                if (depth[blockStart[b]] != 0) continue;
+                var group = new List<int>();
+                var pending = new Stack<int>();
+                groupOf[b] = groups.Count;
+                pending.Push(b);
+                while (pending.Count > 0)
+                {
+                    int current = pending.Pop();
+                    group.Add(current);
+                    foreach (int s in Successors(instrs, index, blockEnd(current) - 1))
                     {
-                        // Static Method: param0 -> stub param3
-                        newInstr = Instruction.Create(OpCodes.Ldarg_3);
-                    }
-                    else
-                    {
-                        // Instance Method: 'this' -> stub param3
-                        newInstr = Instruction.Create(OpCodes.Ldarg_3);
+                        int sb = blockOf[s];
+                        if (depth[s] == 0) continue;
+                        if (groupOf[sb] == -1) { groupOf[sb] = groups.Count; pending.Push(sb); }
+                        else if (groupOf[sb] != groups.Count) throw new Refused("stack shared between groups");
                     }
                 }
-                else if (Instruction.OpCode == OpCodes.Ldarg_1)
-                {
-                    // Original param1 -> stub param4
-                    newInstr = Instruction.Create(OpCodes.Ldarg_S, (byte)4);
-                }
-                else if (Instruction.OpCode == OpCodes.Ldarg_2)
-                {
-                    // Original param2 -> stub param5
-                    newInstr = Instruction.Create(OpCodes.Ldarg_S, (byte)5);
-                }
-                else if (Instruction.OpCode == OpCodes.Ldarg_3)
-                {
-                    // Original param3 -> stub param6
-                    newInstr = Instruction.Create(OpCodes.Ldarg_S, (byte)6);
-                }
-                else if (Instruction.OpCode == OpCodes.Ldarg_S && Instruction.Operand is byte paramIndex)
-                {
-                    // Adjust parameter index
-                    byte newIndex = (byte)(paramIndex + 3);
-                    newInstr = Instruction.Create(OpCodes.Ldarg_S, newIndex);
-                }
-                else if (Instruction.OpCode == OpCodes.Ldarg && Instruction.Operand is int paramIndexInt)
-                {
-                    // Adjust parameter index
-                    int newIndex = paramIndexInt + 3;
-                    newInstr = Instruction.Create(OpCodes.Ldarg, newIndex);
-                }
-                else
-                {
-                    // Copy other instructions as-is
-                    newInstr = new Instruction(Instruction.OpCode, Instruction.Operand);
-                }
-
-                instructionMap[Instruction] = newInstr;
-                body.Instructions.Add(newInstr);
+                group.Sort();
+                groups.Add(group);
+                entries.Add(b);
             }
 
-            // Remove the final ret instruction if it exists
-            if (body.Instructions.Count > 0 && body.Instructions[body.Instructions.Count - 1].OpCode == OpCodes.Ret)
-                body.Instructions.RemoveAt(body.Instructions.Count - 1); //Infinite loop prevention
+            // Group numbers are table indices, in random order; the return number is outside the table
+            var order = Enumerable.Range(0, groups.Count).OrderBy(_ => Generator.Random.Next()).ToArray();
+            Func<int, int> stateOf = i => stateMethods.Count + order[groupOf[blockOf[i]]];
+            int retState = -1 - Generator.Random.Next(int.MaxValue - 1);
 
-            // Second pass: fix instruction references
-            foreach (Instruction Instruction in body.Instructions)
+            // Group method signature: a local or argument the method writes or takes the address of is passed by reference
+            var byRefLocals = new HashSet<Local>(instrs.Where(I => I.OpCode.Code == Code.Stloc || I.OpCode.Code == Code.Ldloca).Select(I => (Local)I.Operand));
+            var byRefArgs = new HashSet<Parameter>(instrs.Where(I => I.OpCode.Code == Code.Starg || I.OpCode.Code == Code.Ldarga).Select(I => (Parameter)I.Operand));
+            if (byRefArgs.Any(P => P.Type.IsByRef)) throw new Refused("writes a by-ref argument");
+            var paramTypes = new List<TypeSig> { new ByRefSig(Module.CorLibTypes.Int32) };
+            paramTypes.AddRange(body.Variables.Select(L => byRefLocals.Contains(L) ? new ByRefSig(L.Type) : L.Type));
+            paramTypes.AddRange(Method.Parameters.Select(P => byRefArgs.Contains(P) ? new ByRefSig(P.Type) : P.Type));
+            MethodSig sig = MethodSig.CreateStatic(Method.ReturnType, paramTypes.ToArray());
+
+            var built = new MethodDef[groups.Count];
+            for (int g = 0; g < groups.Count; g++)
+                built[order[g]] = BuildGroup(Method, groups[g], entries[g], sig.Clone(), instrs, index, depth, blockStart, blockEnd, stateOf, retState, byRefLocals, byRefArgs);
+
+            // The method becomes the dispatcher
+            var dispatcher = new CilBody { InitLocals = true };
+            foreach (Local local in body.Variables.ToArray())
+                dispatcher.Variables.Add(local);
+            var state = new Local(Module.CorLibTypes.Int32);
+            dispatcher.Variables.Add(state);
+            Local result = Method.HasReturnType ? new Local(Method.ReturnType) : null;
+            if (result != null) dispatcher.Variables.Add(result);
+
+            var code = dispatcher.Instructions;
+            var loop = Instruction.Create(OpCodes.Ldloca, state);
+            var head = Instruction.Create(OpCodes.Ldloc, state);
+            code.Add(Instruction.Create(OpCodes.Ldc_I4, stateOf(0)));
+            code.Add(Instruction.Create(OpCodes.Stloc, state));
+            code.Add(Instruction.Create(OpCodes.Br, head));
+            code.Add(loop);
+            foreach (Local local in body.Variables)
+                code.Add(Instruction.Create(byRefLocals.Contains(local) ? OpCodes.Ldloca : OpCodes.Ldloc, local));
+            foreach (Parameter param in Method.Parameters)
+                code.Add(Instruction.Create(byRefArgs.Contains(param) ? OpCodes.Ldarga : OpCodes.Ldarg, param));
+            code.Add(Instruction.Create(OpCodes.Ldsfld, table));
+            code.Add(Instruction.Create(OpCodes.Ldloc, state));
+            code.Add(Instruction.Create(OpCodes.Ldelem_I));
+            code.Add(Instruction.Create(OpCodes.Calli, sig.Clone()));
+            if (result != null) code.Add(Instruction.Create(OpCodes.Stloc, result));
+            code.Add(head);
+            code.Add(Instruction.Create(OpCodes.Ldc_I4, retState));
+            code.Add(Instruction.Create(OpCodes.Bne_Un, loop));
+            if (result != null) code.Add(Instruction.Create(OpCodes.Ldloc, result));
+            code.Add(Instruction.Create(OpCodes.Ret));
+
+            Method.Body = dispatcher;
+            dispatcher.OptimizeMacros();
+            dispatcher.OptimizeBranches();
+            stateMethods.AddRange(built);
+        }
+
+        private static MethodDef BuildGroup(MethodDef Method, List<int> group, int entry, MethodSig sig, IList<Instruction> instrs, Dictionary<Instruction, int> index, int[] depth,
+            List<int> blockStart, Func<int, int> blockEnd, Func<int, int> stateOf, int retState, HashSet<Local> byRefLocals, HashSet<Parameter> byRefArgs)
+        {
+            var stateMethod = new MethodDefUser(Generator.RandomName(), sig, MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.HideBySig);
+            var body = new CilBody { InitLocals = true };
+            stateMethod.Body = body;
+            var code = body.Instructions;
+            int locals = Method.Body.Variables.Count;
+            Parameter stateParam = stateMethod.Parameters[0];
+            Func<Local, Parameter> localParam = L => stateMethod.Parameters[1 + L.Index];
+            Func<Parameter, Parameter> argParam = P => stateMethod.Parameters[1 + locals + P.Index];
+            var temps = new Dictionary<object, Local>();
+            Func<object, TypeSig, Local> temp = (key, type) =>
             {
-                if (Instruction.Operand is Instruction target && instructionMap.ContainsKey(target))
-                {
-                    Instruction.Operand = instructionMap[target];
-                }
-                else if (Instruction.Operand is Instruction[] targets)
-                {
-                    var newTargets = new Instruction[targets.Length];
-                    for (int i = 0; i < targets.Length; i++)
-                        if (instructionMap.ContainsKey(targets[i]))
-                            newTargets[i] = instructionMap[targets[i]];
+                if (!temps.TryGetValue(key, out Local t)) { t = new Local(type); body.Variables.Add(t); temps[key] = t; }
+                return t;
+            };
+            Local defaultValue = Method.HasReturnType ? new Local(Method.ReturnType) : null;
+            if (defaultValue != null) body.Variables.Add(defaultValue);
 
-                    Instruction.Operand = newTargets;
+            var first = new Dictionary<Instruction, Instruction>();
+            var branches = new List<Instruction>();
+            Instruction mark = null;
+            Action<Instruction> add = I => { if (mark == null) mark = I; code.Add(I); };
+            // state = next; return (default value)
+            Action<int> exit = next =>
+            {
+                add(Instruction.Create(OpCodes.Ldarg, stateParam));
+                add(Instruction.Create(OpCodes.Ldc_I4, next));
+                add(Instruction.Create(OpCodes.Stind_I4));
+                if (defaultValue != null) add(Instruction.Create(OpCodes.Ldloc, defaultValue));
+                add(Instruction.Create(OpCodes.Ret));
+            };
+
+            // the group starts at its entry block, which a block merged from a backward jump may precede
+            if (group[0] != entry)
+            {
+                var jump = new Instruction(OpCodes.Br, instrs[blockStart[entry]]);
+                code.Add(jump);
+                branches.Add(jump);
+            }
+
+            foreach (int b in group)
+            {
+                int end = blockEnd(b);
+                for (int i = blockStart[b]; i < end; i++)
+                {
+                    Instruction I = instrs[i];
+                    mark = null;
+                    switch (I.OpCode.Code)
+                    {
+                        case Code.Ldloc:
+                        {
+                            var local = (Local)I.Operand;
+                            add(Instruction.Create(OpCodes.Ldarg, localParam(local)));
+                            if (byRefLocals.Contains(local)) add(Instruction.Create(OpCodes.Ldobj, local.Type.ToTypeDefOrRef()));
+                            break;
+                        }
+                        case Code.Stloc:
+                        {
+                            var local = (Local)I.Operand;
+                            Local t = temp(local, local.Type);
+                            add(Instruction.Create(OpCodes.Stloc, t));
+                            add(Instruction.Create(OpCodes.Ldarg, localParam(local)));
+                            add(Instruction.Create(OpCodes.Ldloc, t));
+                            add(Instruction.Create(OpCodes.Stobj, local.Type.ToTypeDefOrRef()));
+                            break;
+                        }
+                        case Code.Ldloca:
+                            add(Instruction.Create(OpCodes.Ldarg, localParam((Local)I.Operand)));
+                            break;
+                        case Code.Ldarg:
+                        {
+                            var param = (Parameter)I.Operand;
+                            add(Instruction.Create(OpCodes.Ldarg, argParam(param)));
+                            if (byRefArgs.Contains(param)) add(Instruction.Create(OpCodes.Ldobj, param.Type.ToTypeDefOrRef()));
+                            break;
+                        }
+                        case Code.Starg:
+                        {
+                            var param = (Parameter)I.Operand;
+                            Local t = temp(param, param.Type);
+                            add(Instruction.Create(OpCodes.Stloc, t));
+                            add(Instruction.Create(OpCodes.Ldarg, argParam(param)));
+                            add(Instruction.Create(OpCodes.Ldloc, t));
+                            add(Instruction.Create(OpCodes.Stobj, param.Type.ToTypeDefOrRef()));
+                            break;
+                        }
+                        case Code.Ldarga:
+                            add(Instruction.Create(OpCodes.Ldarg, argParam((Parameter)I.Operand)));
+                            break;
+                        case Code.Ret:
+                            // the return value (if any) stays on the stack
+                            add(Instruction.Create(OpCodes.Ldarg, stateParam));
+                            add(Instruction.Create(OpCodes.Ldc_I4, retState));
+                            add(Instruction.Create(OpCodes.Stind_I4));
+                            add(Instruction.Create(OpCodes.Ret));
+                            break;
+                        default:
+                            if (I.Operand is Instruction target && depth[index[target]] == 0)
+                            {
+                                if (I.OpCode.Code == Code.Br) { exit(stateOf(index[target])); break; }
+                                // conditional exit: both ways leave the group
+                                var taken = Instruction.Create(OpCodes.Ldarg, stateParam);
+                                add(new Instruction(I.OpCode, taken));
+                                exit(stateOf(i + 1));
+                                code.Add(taken);
+                                code.Add(Instruction.Create(OpCodes.Ldc_I4, stateOf(index[target])));
+                                code.Add(Instruction.Create(OpCodes.Stind_I4));
+                                if (defaultValue != null) code.Add(Instruction.Create(OpCodes.Ldloc, defaultValue));
+                                code.Add(Instruction.Create(OpCodes.Ret));
+                            }
+                            else if (I.Operand is IList<Instruction> cases && depth[i] == 1)
+                            {
+                                // switch with an empty stack after it: every case leaves the group
+                                var labels = cases.Select(_ => Instruction.Create(OpCodes.Ldarg, stateParam)).ToList();
+                                add(Instruction.Create(OpCodes.Switch, labels));
+                                exit(stateOf(i + 1));
+                                for (int c = 0; c < cases.Count; c++)
+                                {
+                                    code.Add(labels[c]);
+                                    code.Add(Instruction.Create(OpCodes.Ldc_I4, stateOf(index[cases[c]])));
+                                    code.Add(Instruction.Create(OpCodes.Stind_I4));
+                                    if (defaultValue != null) code.Add(Instruction.Create(OpCodes.Ldloc, defaultValue));
+                                    code.Add(Instruction.Create(OpCodes.Ret));
+                                }
+                            }
+                            else
+                            {
+                                var copy = new Instruction(I.OpCode, I.Operand);
+                                add(copy);
+                                if (I.Operand is Instruction || I.Operand is IList<Instruction>) branches.Add(copy);
+                            }
+                            break;
+                    }
+                    first[I] = mark;
+                }
+
+                // falling into a block that starts another group
+                FlowControl flow = instrs[end - 1].OpCode.FlowControl;
+                if (end < instrs.Count && depth[end] == 0 && flow != FlowControl.Branch && flow != FlowControl.Cond_Branch && flow != FlowControl.Return && flow != FlowControl.Throw)
+                {
+                    mark = null;
+                    exit(stateOf(end));
                 }
             }
 
-            // Add the state setting at the end
-            int breakCondition = methodIndex == 0 ? 2 : 0;
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_1));
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4, breakCondition));
-            body.Instructions.Add(Instruction.Create(OpCodes.Stind_I4));
-            body.Instructions.Add(Instruction.Create(OpCodes.Ret));
-
-            stubMethod.Body = body;
-
-            // Update parameter names
-            for (int i = 0; i < stubMethod.Parameters.Count; i++)
-                stubMethod.Parameters[i].Name = $"A_{i}";
-
-            return stubMethod;
+            // branches that stay inside the group
+            foreach (Instruction branch in branches)
+            {
+                if (branch.Operand is Instruction target) branch.Operand = first[target];
+                else branch.Operand = ((IList<Instruction>)branch.Operand).Select(T => first[T]).ToArray();
+            }
+            body.OptimizeMacros();
+            body.OptimizeBranches();
+            return stateMethod;
         }
 
-        private static MethodSig CreateStubMethodSignature(MethodDef originalMethod, ModuleDef Module)
+        private static IEnumerable<Instruction> Targets(Instruction I)
         {
-            var paramTypes = new List<TypeSig>();
-
-            paramTypes.Add(new ByRefSig(Module.CorLibTypes.Int32));
-            paramTypes.Add(new ByRefSig(Module.CorLibTypes.Int32));
-            paramTypes.Add(new ByRefSig(Module.CorLibTypes.Int32));
-
-            if (!originalMethod.IsStatic)
-                paramTypes.Add(originalMethod.DeclaringType.ToTypeSig());
-
-            if (originalMethod.Parameters.Count != 0)
-                foreach (var param in originalMethod.Parameters)
-                    paramTypes.Add(param.Type);
-
-            return MethodSig.CreateStatic(Module.CorLibTypes.Void, paramTypes.ToArray());
+            if (I.Operand is Instruction target) return new[] { target };
+            if (I.Operand is IList<Instruction> targets) return targets;
+            return new Instruction[0];
         }
 
-        private static void ReplaceMethodWithStateMachine(MethodDef Method, int methodIndex, MethodDef stubMethod, TypeDef Type, FieldDef methodTableField)
+        private static IEnumerable<int> Successors(IList<Instruction> instrs, Dictionary<Instruction, int> index, int i)
         {
-            CilBody body = new CilBody();
+            FlowControl flow = instrs[i].OpCode.FlowControl;
+            if (flow == FlowControl.Return || flow == FlowControl.Throw) yield break;
+            foreach (Instruction target in Targets(instrs[i]))
+                yield return index[target];
+            if (flow != FlowControl.Branch) yield return i + 1;
+        }
+
+        private static void AddTypeInitialization(TypeDef Type, FieldDef table, List<MethodDef> stateMethods)
+        {
             ModuleDef Module = Type.Module;
-
-            // Local variables
-            var localNum = new Local(Module.CorLibTypes.Int32);
-            var localNum2 = new Local(Module.CorLibTypes.Int32);
-            var localNum3 = new Local(Module.CorLibTypes.Int32);
-
-            body.Variables.Add(localNum);
-            body.Variables.Add(localNum2);
-            body.Variables.Add(localNum3);
-
-            // Initial setup
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4, methodIndex));
-            body.Instructions.Add(Instruction.Create(OpCodes.Stloc_0));
-
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4, methodIndex));
-            body.Instructions.Add(Instruction.Create(OpCodes.Stloc_1));
-
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4, methodIndex));
-            body.Instructions.Add(Instruction.Create(OpCodes.Stloc_1));
-
-            var loopStart = new Instruction(OpCodes.Nop);
-            var loopEnd = new Instruction(OpCodes.Nop);
-
-            body.Instructions.Add(Instruction.Create(OpCodes.Br, loopEnd));
-            body.Instructions.Add(loopStart);
-
-            // Load address of locals for A_0, A_1, A_2
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldloca, localNum));
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldloca, localNum2));
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldloca, localNum3));
-
-            // Load original Method arguments
-            int paramIndex = 0;
-            if (!Method.IsStatic)
+            var initMethod = new MethodDefUser(Generator.RandomName(), MethodSig.CreateStatic(Module.CorLibTypes.Void), MethodAttributes.Private | MethodAttributes.Static);
+            var body = new CilBody();
+            body.Instructions.Add(OpCodes.Ldc_I4.ToInstruction(stateMethods.Count));
+            body.Instructions.Add(OpCodes.Newarr.ToInstruction(Module.CorLibTypes.IntPtr));
+            body.Instructions.Add(OpCodes.Stsfld.ToInstruction(table));
+            for (int i = 0; i < stateMethods.Count; i++)
             {
-                body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_0));
-                paramIndex++;
+                body.Instructions.Add(OpCodes.Ldsfld.ToInstruction(table));
+                body.Instructions.Add(OpCodes.Ldc_I4.ToInstruction(i));
+                body.Instructions.Add(OpCodes.Ldftn.ToInstruction(stateMethods[i]));
+                body.Instructions.Add(OpCodes.Stelem_I.ToInstruction());
             }
+            body.Instructions.Add(OpCodes.Ret.ToInstruction());
+            initMethod.Body = body;
+            Type.Methods.Add(initMethod);
 
-            for (int i = 0; i < Method.Parameters.Count; i++)
-            {
-                switch (paramIndex)
-                {
-                    case 0: body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_0)); break;
-                    case 1: body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_1)); break;
-                    case 2: body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_2)); break;
-                    case 3: body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_3)); break;
-                    default: body.Instructions.Add(Instruction.Create(OpCodes.Ldarg, paramIndex)); break;
-                }
-                paramIndex++;
-            }
-
-            // Load Method pointer from table
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldsfld, methodTableField));
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldloc_0));
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldelem_I));
-
-            // Calli instruction
-            body.Instructions.Add(new Instruction(OpCodes.Calli)
-            {
-                Operand = stubMethod.MethodSig
-            });
-
-            // Loop condition
-            body.Instructions.Add(loopEnd);
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldloc_1));
-            int breakCondition = methodIndex == 0 ? 2 : 0;
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4, breakCondition));
-            body.Instructions.Add(Instruction.Create(OpCodes.Bne_Un, loopStart));
-
-            // Final assignment
-            body.Instructions.Add(Instruction.Create(OpCodes.Ldc_I4, methodIndex));
-            body.Instructions.Add(Instruction.Create(OpCodes.Stloc_1));
-
-            // Return
-            body.Instructions.Add(Instruction.Create(OpCodes.Ret));
-
-            Method.Body = body;
-        }
-
-        private static void AddTypeInitialization(TypeDef type, FieldDef methodTableField)
-        {
-            MethodDef staticConstructor = type.FindOrCreateStaticConstructor();
-
-            string initMethodName = Generator.RandomName();
-            MethodDefUser initMethod = new MethodDefUser(initMethodName, MethodSig.CreateStatic(type.Module.CorLibTypes.Void), MethodAttributes.Private | MethodAttributes.Static);
-
-            CilBody initBody = new CilBody();
-
-            var stubMethods = typeStubMethods[type];
-
-            initBody.Instructions.Add(OpCodes.Ldc_I4.ToInstruction(stubMethods.Count));
-            initBody.Instructions.Add(OpCodes.Newarr.ToInstruction(type.Module.CorLibTypes.IntPtr));
-            initBody.Instructions.Add(OpCodes.Stsfld.ToInstruction(methodTableField));
-
-            for (int i = 0; i < stubMethods.Count; i++)
-            {
-                initBody.Instructions.Add(OpCodes.Ldsfld.ToInstruction(methodTableField));
-                initBody.Instructions.Add(OpCodes.Ldc_I4.ToInstruction(i));
-                initBody.Instructions.Add(OpCodes.Ldftn.ToInstruction(stubMethods[i]));
-                initBody.Instructions.Add(OpCodes.Stelem_I.ToInstruction());
-            }
-
-            initBody.Instructions.Add(OpCodes.Ret.ToInstruction());
-            initMethod.Body = initBody;
-
-            type.Methods.Add(initMethod);
-
-            CilBody cctorBody = staticConstructor.Body;
-            int retIndex = cctorBody.Instructions.Count - 1;
-            cctorBody.Instructions.Insert(retIndex, OpCodes.Call.ToInstruction(initMethod));
+            // the table is filled before anything else the type initializer does
+            CilBody cctor = Type.FindOrCreateStaticConstructor().Body;
+            cctor.SimplifyBranches();
+            cctor.Instructions.Insert(0, OpCodes.Call.ToInstruction(initMethod));
+            cctor.OptimizeBranches();
         }
     }
 }

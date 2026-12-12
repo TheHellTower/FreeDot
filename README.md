@@ -58,14 +58,7 @@ Always comply with applicable laws and respect intellectual property rights.
 
 ---
 
-## 📊 Preview
-
-[View Video](https://i.imgur.com/Ig13JDC.mp4)
-[![](https://i.imgur.com/Ig13JDC.gif)](https://i.imgur.com/Ig13JDC.mp4)
-
-*Visual representation of how FreeDot transforms your code*
-
-### 🎬 Demo
+## 🎬 Demo
 
 ![FreeDot demo](assets/demo.gif)
 
